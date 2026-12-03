@@ -1,0 +1,44 @@
+server:
+  port: ${PORT:3000}
+  shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+spring:
+  application:
+    name: share-meal-api
+  jackson:
+    use-jackson2-defaults: true
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+supabase:
+  url: ${SUPABASE_URL:}
+  service-key: ${SUPABASE_SERVICE_KEY:}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      show-components: never
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,supabase
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+logging:
+  structured:
+    format:
+      console: logstash
+  level:
+    org.springframework.web.client: WARN
+    org.springframework.security: WARN

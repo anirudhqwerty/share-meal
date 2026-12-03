@@ -4,7 +4,7 @@ Analysis date: 2026-12-04. Source baseline: `dc78f13` on `fix/full-app-audit`.
 
 ## 1. Scope, evidence, and current operational state
 
-This report documents the existing application and assesses a future Java Spring Boot migration. It does not implement that migration.
+This report originally documented the Express application and assessed a future Java Spring Boot migration. Sections 1–8 preserve that audit and proposal history. **Section 9 records the subsequently implemented Java replacement in `backend-java/`, its verification and deployment limits.** Express remains deployed; no production traffic or frontend API configuration has been changed.
 
 **Current state:** the backend is deployed, the database is hosted in Supabase and connected, and the React Native application is working. These operational facts were confirmed by the repository owner during this review. Independently, a read-only request to `https://share-meal-six.vercel.app/api/health` returned HTTP 200 and `{"status":"ok","timestamp":"2026-12-03T19:32:28.005Z"}`. The health route itself does not query the database; database connectivity and app operation are owner-confirmed, rather than conclusions derived from that route.
 
@@ -973,3 +973,103 @@ Primary evidence paths:
 - Proposed JWT capability: official Spring Security reference linked in section 6.3; no external documentation is used to assert unobserved current project settings.
 
 Details to confirm before implementation—not blockers to this documentation or claims against current operation—include exact deployed commit, live catalog drift beyond checked-in SQL, Supabase signing/confirmation/backup/region settings, runtime connection limits, public web hosting, store distribution state and desired migration workload/SLO/budget. Owner-confirmed deployed backend, connected Supabase and working RN app remain the current operational baseline.
+
+## 9. Implemented Java compatibility backend
+
+Implementation date: 2026-12-04. This section supersedes the future-only implementation status in the original audit above. Sections 1–8 retain the Express baseline and migration recommendation history; optional JDBC/JPA/local-JWT/business-logic relocation proposals there were **not** adopted in this compatibility migration.
+
+### 9.1 Deployment status and preserved boundary
+
+`backend-java/` now contains an implemented Spring Boot replacement for all 19 REST operations. The executable JAR builds and local automated verification passes. **Express on Vercel remains the deployed backend.** No frontend source/API configuration, Supabase schema, records, Auth/Storage settings, PostGIS, functions, triggers, RLS or grants were changed. No production traffic moved, cloud resources provisioned, migrations executed against Supabase, or live fixtures created. The excluded directories remain excluded. Unrelated existing untracked work was preserved.
+
+The intended cutover remains one frontend environment change: `EXPO_PUBLIC_API_URL=https://<java-api-host>`, followed by rebuilding/releasing affected applications after deployment verification and explicit cutover authorization. Existing service wrappers add `/api`; the configured host must not add it again. The old Express backend remains available for rollback, using the same database and sessions.
+
+### 9.2 Java framework and module structure
+
+Java 21 LTS; Spring Boot **4.2.0**; Spring MVC, Security, Jakarta Bean Validation, Jackson 3, RestClient, Actuator; springdoc **3.2.1**; official Maven Wrapper **3.3.4** with Maven **3.9.11**. Versions were verified against official [Spring Boot requirements](https://docs.spring.io/spring-boot/system-requirements.html), [springdoc documentation](https://springdoc.org/) and Maven Central. No Hibernate, JPA, JDBC, Flyway or Liquibase dependency was introduced.
+
+| Package under `com.sharemeal` | Implemented responsibility |
+| --- | --- |
+| `config` | Validated environment, MVC/security/CORS, request parsing/size/correlation, liveness/readiness, development OpenAPI |
+| `security` | Remote bearer verification and authenticated actor with authoritative application role |
+| `account` | Registration, me, radius and token controllers/services/input/output DTOs |
+| `donation` | Creation, own/nearby list, detail authorization/projections and manual expiry |
+| `request` | NGO requests/history and donor approval/rejection dispatch |
+| `pickup` | Owned pickup lists and participant complete/cancel dispatch |
+| `notification` | Inbox/read/cursor contracts and activity-driven push delivery |
+| `integration.supabase` | Reusable fixed-origin Auth/PostgREST HTTP gateway and SQLSTATE parsing |
+| `integration.expo` | Fixed Expo Push HTTP endpoint, bounded timeout and response handling |
+| `common.validation`, `common.exception` | Legacy-compatible JSON value validation and centralized error responses |
+
+Controllers use constructor-injected services/gateways and request/response DTOs. Input fields retain JSON values until legacy validation so missing/null distinctions and numeric-string coordinates survive. Response wrappers retain raw Supabase JSON records instead of transforming geography, timestamps, nested relation object/array structure or nullable/numeric columns. Source contract and endpoint-specific error/status behavior remain those in section 3.3; `backend-java/API_COMPATIBILITY.md` maps every operation to its implementation/test coverage.
+
+### 9.3 Authentication and authorization
+
+`security/BearerFilter.java` validates case-insensitive Bearer syntax and verifies each token through `GET /auth/v1/user`. It obtains verified UUID/email and queries `app_users.role` separately. Rejected identity is 401; unavailable identity verification or profile lookup is 503. Authenticated unregistered users can register and receive the existing me 404. Application roles never come from client actor IDs, `preferred_role` metadata or JWT platform role claims. Services retain role/owner read filters; SQL RPCs retain authoritative mutation ownership and registered-role immutability.
+
+Spring Security uses stateless authentication, disabled session/request caching/form/basic/cookie login and disabled CSRF for the bearer-only API. CORS allows existing native/web clients without credentials/cookies. No password login, signup or refresh endpoints were added. React Native continues managing Supabase Auth directly.
+
+The integration has two separate HTTP clients: identity requests carry the user bearer token and API key; privileged database requests always carry the service bearer/API key. User tokens never replace the privileged client's authorization. Fixed relative path validation and disabled redirects prevent privileged requests from being redirected to arbitrary external hosts. Expo uses its own client without Supabase headers.
+
+### 9.4 Database and lifecycle
+
+All seven application tables remain in Supabase. Java queries PostgREST with existing filters, ordering, projections and return-representation semantics. It calls only the existing registration/create/workflow/expiry/nearby RPCs. `get_nearby_ngos`, trigger functions, Storage and realtime configuration remain untouched; no new runtime call to that helper was added.
+
+SQL remains responsible for advisory/row locks, duplicate prevention, approval and competitor rejection, manual/automatic expiry, completion, cancellation/reopening, rollback and transactional notification creation. Java does not duplicate those transitions or set a different notification policy. Lazy expiry remains on donation list/detail and NGO history. PostGIS retains meter-based geography/radius filtering and kilometer distance ordering. Direct detail/request eligibility remains independent of discovery radius; completion does not introduce a stricter expiry rule.
+
+### 9.5 Inbox and push
+
+Inbox retains owner scoping, the exact seven-field public projection, descending timestamp/ID ordering, pages of 50, base64url JSON cursors and original timestamp precision/offset. Push delivery internals remain excluded. Mark-one and mark-all match existing ownership/error behavior.
+
+`PushDeliveryService` ports the Express delivery lifecycle: scoped recovery of sending rows older than five minutes; pending/failed selection below three attempts; maximum 100 records; optimistic claim matching status and previous attempt count; token snapshot; skipped invalid/missing tokens; Expo tickets/errors; conditional `DeviceNotRegistered` cleanup that preserves rotated tokens. Payload retains `/notifications`, `notificationId`, `donationId`, default sound and Android channel `share-meal`. Expo response timeout is eight seconds. Failure isolation preserves successful business responses/inbox records. No cron, worker, queue, receipt poller or Firebase Admin replacement was added. Activity-driven retry and crash-related external duplicate-delivery risks remain.
+
+### 9.6 Configuration, operations and packaging
+
+`application.yml` supports existing `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `PORT` and `SPRING_PROFILES_ACTIVE`, validates required settings at startup, and exposes only detail-free Actuator health. Dev enables Swagger/OpenAPI; production/default profiles disable them. Public `/api/health` remains independent liveness with UTC ISO timestamp. Separate `/actuator/health/liveness` reports process state; readiness checks PostgREST access with a zero-row read and Supabase Auth health. Readiness never performs lazy expiry or mutations.
+
+Structured console logs include safe bounded correlation IDs and method/status/duration; they omit request bodies, tokens, query strings and downstream exception messages. JSON parsing rejects malformed/non-object mutation bodies, supports bodyless mutations and enforces 10 MiB for fixed-length/chunked requests. Errors use the existing JSON envelope, including unknown routes.
+
+Deployment artifacts are independent of Vercel: executable `target/application.jar`, multi-stage Java 21 Dockerfile, runtime/build ignore files, EB Java SE Procfile, port 5000/readiness settings, nginx body limit/JSON 413 handling and a Windows-compatible ZIP packaging script. Packaging was checked to include dot-directories with Linux-compatible forward-slash ZIP paths. GitHub Actions builds/tests Java, retained Node regressions and frontend lint/typecheck. No AWS provisioning/deployment was performed.
+
+### 9.7 Verification evidence and remaining acceptance gates
+
+Completed locally:
+
+- Maven Wrapper `verify`: **97 Java tests passed**, zero failures/errors/skips; executable JAR produced.
+- All 19 operations exercised in MockMvc; auth/role/unregistered/error/ownership/projection/cursor/validation regressions included.
+- Real RestClient HTTP tests use local Supabase doubles and mock Expo transport, verifying headers, URI encoding, error parsing and credential separation.
+- Actual embedded Java HTTP server tests verify requests, readiness outage, health/liveness, OpenAPI, chunked size limit and existing frontend transport/wrappers unchanged.
+- Push state/retry/token-rotation/concurrent-claim tests passed against isolated stateful doubles.
+- Existing `npm --prefix backend test`: **29 regressions passed**, including retained PGlite SQL workflow/rollback/trigger/permission tests.
+- Existing frontend lint and TypeScript typecheck passed.
+- Windows EB packaging and ZIP entry layout verified; new Node integration scripts passed syntax checks.
+
+JUnit Jupiter 5.14.1 is pinned as requested. Framework 7.1's JUnit extension requires JUnit 6; tests instead use ordinary JUnit 5 lifecycle methods to start Spring contexts and configure MockMvc, retaining latest Boot without claiming extension compatibility.
+
+**Not performed:** real Supabase/PostGIS round trips or concurrent SQL verification, Docker image build/runtime (daemon unavailable), AWS/cloud/TLS deployment, real devices/Expo-FCM receipts, staging load/latency tests, and production catalog drift inspection. An extra standalone packaged-JAR process launch was rejected by automatic approval review (`blocked by policy`); the packaged JAR exists and embedded-server HTTP tests passed, but that separate smoke test is not claimed.
+
+`backend-java/tests/isolated-supabase.cjs` supplies opt-in real integration/concurrent-approval verification against an explicitly selected, already-prepared, separate test project. It does not apply schema scripts, load production credentials or run automatically. No test-project credentials were supplied, so it was not executed. Retained PGlite POINT/shim tests and concurrent in-memory claim tests are not substitutes for real PostGIS/multi-connection verification.
+
+Remaining risks before cutover: confirm live schema/grants match the audit; run isolated workflow/spatial/concurrency checks; verify target platform startup/proxy/secret configuration and actual mobile/web Auth/Storage/maps/push behavior; measure the existing 15-second client budget against remote Auth + PostgREST + awaited push. Deployment and cutover are separate authorization gates.
+
+### 9.8 Implemented replacement architecture
+
+```mermaid
+flowchart LR
+    APP[Unchanged Expo SDK 54 app] -->|Current production API| EXPRESS[Existing Vercel Express backend]
+    APP -.->|Authorized future API host cutover only| JAVA[Implemented Java 21 / Spring Boot API]
+    JAVA --> AUTHCLIENT[Separate remote Auth verifier]
+    JAVA --> GATEWAY[Privileged fixed-origin PostgREST gateway]
+    AUTHCLIENT --> AUTH[Existing Supabase Auth]
+    APP -->|Unchanged sessions| AUTH
+    APP -->|Unchanged image upload| STORAGE[Existing food_images Storage]
+    GATEWAY --> DB[(Existing Supabase PostgreSQL / PostGIS)]
+    DB --> RPC[Existing atomic RPCs / triggers / RLS / grants]
+    JAVA --> PUSH[Scoped inbox / claim / Expo delivery]
+    PUSH --> GATEWAY
+    PUSH --> EXPO[Existing Expo Push API / FCM]
+    EXPRESS --> DB
+    OPS[Docker / EB artifacts prepared; not deployed] -.-> JAVA
+```
+
+Detailed setup, command sequences, endpoint matrix and rollback: `backend-java/README.md`, `backend-java/DEPLOYMENT.md`, `backend-java/API_COMPATIBILITY.md`.
